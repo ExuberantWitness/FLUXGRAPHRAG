@@ -6,7 +6,10 @@ from .openie_openai import ChunkInfo
 from ..utils.misc_utils import NerRawOutput, TripleRawOutput
 from ..utils.logging_utils import get_logger
 from ..prompts import PromptTemplateManager
-from ..llm.vllm_offline import VLLMOffline
+try:
+    from ..llm.vllm_offline import VLLMOffline
+except ImportError:
+    VLLMOffline = None
 
 logger = get_logger(__name__)
 
