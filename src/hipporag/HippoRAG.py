@@ -26,6 +26,11 @@ try:
 except ImportError:
     VLLMOfflineOpenIE = None
 from .information_extraction.openie_transformers_offline import TransformersOfflineOpenIE
+from .information_extraction.spacy_ner import SpacyNER
+from .information_extraction.schema_fact_extract import RelationExtractor
+from .ontology_filtering import filter_low_frequency_ontology
+from .resolve_conflict import ConflictResolver
+from .memory import ThreeLayerMemory
 from .evaluation.retrieval_eval import RetrievalRecall
 from .evaluation.qa_eval import QAExactMatch, QAF1Score
 from .prompts.linking import get_query_instruction
@@ -220,53 +225,131 @@ class HippoRAG:
 
     def index(self, docs: List[str]):
         """
-        Indexes the given documents based on the HippoRAG 2 framework which generates an OpenIE knowledge graph
-        based on the given documents and encodes passages, entities and facts separately for later retrieval.
-
-        Parameters:
-            docs : List[str]
-                A list of documents to be indexed.
+        Indexes documents using the FLUXGRAPHRAG pipeline:
+        spaCy NER → LLM relation extraction → ontology filtering → conflict resolution → graph construction.
         """
 
-        logger.info(f"Indexing Documents")
+        logger.info(f"Indexing {len(docs)} documents")
 
-        logger.info(f"Performing OpenIE")
-
-        if self.global_config.openie_mode == 'offline':
-            self.pre_openie(docs)
-
+        # Step 1: Insert chunks into embedding store
         self.chunk_embedding_store.insert_strings(docs)
         chunk_to_rows = self.chunk_embedding_store.get_all_id_to_rows()
-
-        all_openie_info, chunk_keys_to_process = self.load_existing_openie(chunk_to_rows.keys())
-        new_openie_rows = {k : chunk_to_rows[k] for k in chunk_keys_to_process}
-
-        if len(chunk_keys_to_process) > 0:
-            new_ner_results_dict, new_triple_results_dict = self.openie.batch_openie(new_openie_rows)
-            self.merge_openie_results(all_openie_info, new_openie_rows, new_ner_results_dict, new_triple_results_dict)
-
-        if self.global_config.save_openie:
-            self.save_openie_results(all_openie_info)
-
-        ner_results_dict, triple_results_dict = reformat_openie_results(all_openie_info)
-
-        assert len(chunk_to_rows) == len(ner_results_dict) == len(triple_results_dict), f"len(chunk_to_rows): {len(chunk_to_rows)}, len(ner_results_dict): {len(ner_results_dict)}, len(triple_results_dict): {len(triple_results_dict)}"
-
-        # prepare data_store
         chunk_ids = list(chunk_to_rows.keys())
 
-        chunk_triples = [[text_processing(t) for t in triple_results_dict[chunk_id].triples] for chunk_id in chunk_ids]
+        # Step 2: spaCy NER — extract entities from all docs
+        logger.info(f"[FLUXGRAPHRAG] Step 1/6: spaCy NER")
+        spacy_ner = SpacyNER(
+            model_name=self.global_config.spacy_model_name,
+            chunk_size=self.global_config.spacy_chunk_size,
+            excluded_labels=set(self.global_config.excluded_entity_labels),
+            max_entities_per_chunk=self.global_config.max_entities_per_chunk,
+        )
+
+        all_chunks_with_entities = []
+        for doc_idx, doc_text in enumerate(docs):
+            chunks = spacy_ner.extract(doc_text)
+            for c in chunks:
+                c["doc_idx"] = doc_idx
+                c["chunk_id"] = f"doc{doc_idx}_chunk{c['chunk_id']}"
+            all_chunks_with_entities.extend(chunks)
+
+        logger.info(f"[FLUXGRAPHRAG] spaCy NER: {len(all_chunks_with_entities)} chunks with entities")
+
+        # Step 3: LLM relation extraction
+        logger.info(f"[FLUXGRAPHRAG] Step 2/6: LLM Relation Extraction")
+        relation_extractor = RelationExtractor(
+            llm_model=self.llm_model,
+            max_entities_per_chunk=self.global_config.max_entities_per_chunk,
+        )
+        all_triples = relation_extractor.extract_relations_batch(all_chunks_with_entities, max_workers=4)
+        logger.info(f"[FLUXGRAPHRAG] Extracted {len(all_triples)} relations")
+
+        # Step 4: Build OpenIE-format data for ontology filtering
+        logger.info(f"[FLUXGRAPHRAG] Step 3/6: Ontology Filtering")
+        openie_data = self._build_openie_format(all_chunks_with_entities, all_triples)
+        filtered_data = filter_low_frequency_ontology(openie_data, min_count=self.global_config.ontology_min_count)
+
+        # Step 5: Conflict resolution
+        logger.info(f"[FLUXGRAPHRAG] Step 4/6: Conflict Resolution")
+        if self.global_config.enable_conflict_resolution and len(all_triples) > 0:
+            conflict_resolver = ConflictResolver(
+                llm_model=self.llm_model,
+                schema_frequency_threshold=self.global_config.conflict_schema_frequency_threshold,
+            )
+            triples_for_conflict = [
+                {"triple": t.triple, "schema": list(t.schema), "chunk_id": t.chunk_id, "passage": ""}
+                for t in all_triples
+            ]
+            # Attach passages
+            chunk_id_to_text = {c["chunk_id"]: c["chunk_text"] for c in all_chunks_with_entities}
+            for item in triples_for_conflict:
+                item["passage"] = chunk_id_to_text.get(item["chunk_id"], "")
+
+            conflict_resolver.add_triples(triples_for_conflict)
+            conflict_result = conflict_resolver.detect_and_resolve()
+            logger.info(f"[FLUXGRAPHRAG] Conflict resolution: {conflict_result.get('summary', 'done')}")
+
+        # Step 6: Build three-layer memory
+        logger.info(f"[FLUXGRAPHRAG] Step 5/6: Three-Layer Memory")
+        if self.global_config.enable_three_layer_memory:
+            self.memory = ThreeLayerMemory()
+            self.memory.build_from_openie_results(filtered_data)
+            memory_path = os.path.join(self.working_dir, "memory.json")
+            self.memory.save(memory_path)
+
+        # Step 7: Build igraph (original HippoRAG graph construction)
+        logger.info(f"[FLUXGRAPHRAG] Step 6/6: Build igraph + Embeddings")
+
+        # Convert triples to format expected by HippoRAG graph construction
+        chunk_triples = []
+        chunk_triple_entities = []
+        docs_list = filtered_data.get("docs", [])
+
+        # Map chunk data back to HippoRAG chunk IDs
+        doc_chunk_triples = defaultdict(list)
+        doc_chunk_entities = defaultdict(list)
+
+        for doc_data in docs_list:
+            triples = doc_data.get("extracted_triples", [])
+            ontology_map = doc_data.get("extracted_triple_ontology", {})
+            # Get entities from triples
+            entities_in_doc = set()
+            processed_triples = []
+            for t in triples:
+                if isinstance(t, list) and len(t) == 3:
+                    pt = [text_processing(x) for x in t]
+                    processed_triples.append(pt)
+                    entities_in_doc.add(pt[0])
+                    entities_in_doc.add(pt[2])
+
+            # Find matching HippoRAG chunk ID
+            doc_idx = doc_data.get("doc_idx", 0)
+            passage = doc_data.get("passage", doc_data.get("chunk_text", ""))
+
+            # Map to closest HippoRAG chunk
+            best_chunk_id = None
+            for cid, crow in chunk_to_rows.items():
+                if passage[:100] in crow["content"] or crow["content"][:100] in passage:
+                    best_chunk_id = cid
+                    break
+
+            if best_chunk_id:
+                doc_chunk_triples[best_chunk_id].extend(processed_triples)
+                doc_chunk_entities[best_chunk_id].update(entities_in_doc)
+
+        # Build per-chunk triples in chunk_ids order
+        for chunk_id in chunk_ids:
+            chunk_triples.append(doc_chunk_triples.get(chunk_id, []))
+            chunk_triple_entities.append(list(doc_chunk_entities.get(chunk_id, [])))
+
         entity_nodes, chunk_triple_entities = extract_entity_nodes(chunk_triples)
         facts = flatten_facts(chunk_triples)
 
-        logger.info(f"Encoding Entities")
+        logger.info(f"Encoding {len(entity_nodes)} entities, {len(facts)} facts")
         self.entity_embedding_store.insert_strings(entity_nodes)
-
-        logger.info(f"Encoding Facts")
         self.fact_embedding_store.insert_strings([str(fact) for fact in facts])
 
-        logger.info(f"Constructing Graph")
-
+        logger.info(f"Constructing Graph ({len(entity_nodes)} entities, {len(facts)} facts)")
         self.node_to_node_stats = {}
         self.ent_node_to_chunk_ids = {}
 
@@ -276,9 +359,41 @@ class HippoRAG:
         if num_new_chunks > 0:
             logger.info(f"Found {num_new_chunks} new chunks to save into graph.")
             self.add_synonymy_edges()
-
             self.augment_graph()
             self.save_igraph()
+
+    def _build_openie_format(self, chunks_with_entities, all_triples):
+        """Convert spaCy + relation extraction results to OpenIE format for ontology filtering."""
+        # Group triples by chunk_id
+        triples_by_chunk = defaultdict(list)
+        for t in all_triples:
+            triples_by_chunk[t.chunk_id].append(t)
+
+        docs = []
+        for chunk in chunks_with_entities:
+            chunk_id = chunk["chunk_id"]
+            chunk_triples = triples_by_chunk.get(chunk_id, [])
+
+            extracted_triple_ontology = {}
+            extracted_triples = []
+            for t in chunk_triples:
+                triple_key = str(t.triple)
+                ontology = [t.head_type, t.relation, t.tail_type]
+                extracted_triple_ontology[triple_key] = ontology
+                extracted_triples.append(list(t.triple))
+
+            docs.append({
+                "idx": chunk_id,
+                "chunk_id": chunk_id,
+                "passage": chunk["chunk_text"],
+                "chunk_text": chunk["chunk_text"],
+                "doc_idx": chunk.get("doc_idx", 0),
+                "entities": chunk.get("entities", []),
+                "extracted_triples": extracted_triples,
+                "extracted_triple_ontology": extracted_triple_ontology,
+            })
+
+        return {"docs": docs}
 
     def delete(self, docs_to_delete: List[str]):
         """

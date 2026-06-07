@@ -181,6 +181,47 @@ class BaseConfig:
         default=0.5,
         metadata={"help": "Damping factor for ppr algorithm."}
     )
+
+
+    # FLUXGRAPHRAG: spaCy NER attributes
+    spacy_model_name: str = field(
+        default="en_core_web_trf",
+        metadata={"help": "spaCy model for NER."}
+    )
+    spacy_chunk_size: int = field(
+        default=512,
+        metadata={"help": "Token count per chunk for spaCy NER."}
+    )
+    excluded_entity_labels: list = field(
+        default_factory=lambda: ["CARDINAL", "ORDINAL", "MONEY", "PERCENT", "QUANTITY", "TIME"],
+        metadata={"help": "Entity labels to exclude from NER results."}
+    )
+    max_entities_per_chunk: int = field(
+        default=50,
+        metadata={"help": "Max entities to keep per chunk after filtering."}
+    )
+
+    # FLUXGRAPHRAG: Ontology filtering
+    ontology_min_count: int = field(
+        default=2,
+        metadata={"help": "Remove ontologies appearing fewer than this count."}
+    )
+
+    # FLUXGRAPHRAG: Conflict resolution
+    enable_conflict_resolution: bool = field(
+        default=True,
+        metadata={"help": "Enable conflict detection and resolution."}
+    )
+    conflict_schema_frequency_threshold: int = field(
+        default=1,
+        metadata={"help": "Schema frequency threshold to trigger conflict check."}
+    )
+
+    # FLUXGRAPHRAG: Three-layer memory
+    enable_three_layer_memory: bool = field(
+        default=True,
+        metadata={"help": "Build three-layer memory alongside igraph."}
+    )
     
     
     # QA specific attributes
